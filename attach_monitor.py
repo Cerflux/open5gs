@@ -44,7 +44,11 @@ RX level comes from the eNB PHY log over the same websocket:
 Only UL PUSCH lines are used. EPRE is the power of one resource element,
 and each PRB has 12 subcarriers, so
   rx_level = epre + 10*log10(n_prb * 12)
-The line also shows PRB, TA, SNR, and HARQ.
+The line also shows PRB, TA, SNR, HARQ, and the cell from the lteenb
+log (PHY cell index plus the "# Cell" id, PCI, EARFCN, and mode).
+
+The [UE] marker line also gets cell_id from ue_get, matched by eNB UE id:
+  {"message":"ue_get","stats":true}
 
 Usage:
   python3 attach_monitor.py <IMSI>
@@ -154,6 +158,10 @@ RE_PUSCH = re.compile(
     r"ta=(?P<ta>-?\d+(?:\.\d+)?)"
 )
 RE_PUSCH_CRC = re.compile(r"\bcrc=(\w+)")
+# lteenb startup line: "# Cell 0x01: earfcn=1850 pci=1 mode=FDD"
+RE_CELL_INFO = re.compile(
+    r"# Cell (0x[0-9a-fA-F]+):\s+earfcn=(\d+)\s+pci=(\d+)\s+mode=(\S+)"
+)
 # One summary a second. log_get itself is polled faster so the PHY buffer drains.
 RX_PRINT_EVERY = 1.0
 PHY_POLL_EVERY = 0.2
@@ -265,6 +273,7 @@ class UeRec:
         self.rx_ta = None
         self.rx_snr = None
         self.rx_harq = None
+        self.rx_cell = None
 
     def phase(self) -> str:
         if self.s1 == "link-down":
@@ -319,6 +328,10 @@ class UeMap:
         self._rx_bucket: list[dict] = []
         self._rx_enb = None
         self._rx_print_at = 0.0
+        # PHY cell index 1 is the first "# Cell" line in the lteenb log.
+        self.cell_info: list[dict] = []
+        # enb_ue_id -> cell_id values from the latest ue_get reply.
+        self.ue_cells: dict[int, list] = {}
 
     def on_enb(self, line: str) -> None:
         ts = clock_of(line)
@@ -598,7 +611,8 @@ class UeMap:
         cell = rec.cell or "-"
         print(
             f"[UE] {ts}  IMSI {rec.imsi}  "
-            f"eNB-UE {enb}  MME-UE {mme}  TAC {tac}  CI {cell}\n"
+            f"eNB-UE {enb}  MME-UE {mme}  TAC {tac}  CI {cell}  "
+            f"{self.ue_cell_text(rec.enb_id)}\n"
             f"     {rec.phase()}\n"
             f"     RRC {rec.rrc}   S1 {rec.s1}   NAS {rec.nas}\n"
             f"     eNB {rec.enb_ts}  {rec.enb_event}\n"
@@ -626,6 +640,7 @@ class UeMap:
             if sample is None:
                 continue
             sample["rnti"] = entry.get("rnti")
+            sample["cell"] = entry.get("cell")
             sample["ts"] = phy_clock(entry.get("timestamp"))
             self._rx_bucket.append(sample)
         if not self._rx_bucket:
@@ -638,6 +653,7 @@ class UeMap:
         rec.rx_ta = latest["ta"]
         rec.rx_snr = latest["snr"]
         rec.rx_harq = latest["harq"]
+        rec.rx_cell = latest.get("cell")
         now = time.monotonic()
         if now - self._rx_print_at < RX_PRINT_EVERY:
             return
@@ -655,6 +671,7 @@ class UeMap:
         rnti_text = "-" if rnti is None else str(rnti)
         print(
             f"[RX] {latest['ts']}  IMSI {rec.imsi}  eNB-UE {rec.enb_id}  "
+            f"{self.cell_text(latest.get('cell'))}"
             f"rnti {rnti_text}  harq {latest['harq']}  "
             f"prb {latest['prb_start']}:{latest['n_prb']}  "
             f"symb {latest['symb_start']}:{latest['n_symb']}  "
@@ -665,12 +682,72 @@ class UeMap:
             flush=True,
         )
 
-    @staticmethod
-    def _rx_line(rec: UeRec) -> str:
+    def on_ue_get(self, msg: dict) -> None:
+        """Map each enb_ue_id to the cell_id values in its cells list."""
+        found: dict[int, list] = {}
+        for ue in msg.get("ue_list") or []:
+            enb_id = ue.get("enb_ue_id")
+            if enb_id is None:
+                continue
+            try:
+                enb_id = int(enb_id)
+            except (TypeError, ValueError):
+                continue
+            cell_ids = []
+            for cell in ue.get("cells") or []:
+                cell_id = cell.get("cell_id")
+                if cell_id is not None:
+                    cell_ids.append(cell_id)
+            found[enb_id] = cell_ids
+        self.ue_cells = found
+
+    def ue_cell_text(self, enb_id) -> str:
+        if enb_id is None:
+            return "cell_id -"
+        cells = self.ue_cells.get(enb_id)
+        if not cells:
+            return "cell_id -"
+        return "cell_id " + ",".join(str(cell_id) for cell_id in cells)
+
+    def note_enb_line(self, line: str) -> None:
+        """Keep the cell description from the lteenb log header."""
+        match = RE_CELL_INFO.search(line)
+        if not match:
+            return
+        info = {
+            "id": match.group(1),
+            "earfcn": int(match.group(2)),
+            "pci": int(match.group(3)),
+            "mode": match.group(4),
+        }
+        for index, existing in enumerate(self.cell_info):
+            if existing["id"] == info["id"]:
+                self.cell_info[index] = info
+                return
+        self.cell_info.append(info)
+
+    def cell_text(self, cell) -> str:
+        """PHY cell index plus the matching '# Cell' line, when the log has one."""
+        if cell is None:
+            return ""
+        info = None
+        if isinstance(cell, int) and 1 <= cell <= len(self.cell_info):
+            info = self.cell_info[cell - 1]
+        elif len(self.cell_info) == 1:
+            info = self.cell_info[0]
+        if info is None:
+            return f"cell {cell}  "
+        return (
+            f"cell {cell} id {info['id']} pci {info['pci']} "
+            f"earfcn {info['earfcn']} {info['mode']}  "
+        )
+
+    def _rx_line(self, rec: UeRec) -> str:
         if rec.rx_level is None:
             return ""
         return (
-            f"\n     RX epre {rec.rx_epre:.1f} dBm  prb {rec.rx_prb}  "
+            f"\n     RX {self.cell_text(rec.rx_cell)}"
+            f"epre {rec.rx_epre:.1f} dBm  prb {rec.rx_prb}  "
             f"ta {rec.rx_ta:.1f}  snr {rec.rx_snr:.1f} dB  "
             f"harq {rec.rx_harq}  rx_level {rec.rx_level:.1f} dBm"
         )
@@ -734,13 +811,25 @@ def enb_log_path(explicit: str | None) -> str | None:
     env = os.environ.get("AMARISOFT_ENB_LOG", "").strip()
     if env:
         return env
-    for path in (
-        "/home/cerflux/amarisoft/www/live/enb0.log",
-        "/home/cerflux/amarisoft/ltewww-2025-12-12/live/enb0.log",
-    ):
-        if os.path.isfile(path):
-            return path
-    return None
+    # The running lteenb rewrites whichever enb*.log it was started with.
+    # enb0.log can still be sitting there from an older single-cell run,
+    # so take the newest enb log. Its "# Cell" header is the EARFCN table.
+    live_dirs = (
+        "/home/cerflux/amarisoft/www/live",
+        "/home/cerflux/amarisoft/ltewww-2025-12-12/live",
+    )
+    candidates = []
+    for live_dir in live_dirs:
+        if not os.path.isdir(live_dir):
+            continue
+        for name in os.listdir(live_dir):
+            if name.startswith("enb") and name.endswith(".log"):
+                path = os.path.join(live_dir, name)
+                if os.path.isfile(path):
+                    candidates.append(path)
+    if not candidates:
+        return None
+    return max(candidates, key=os.path.getmtime)
 
 
 def mme_log_path() -> str:
@@ -779,6 +868,9 @@ async def send_and_recv(ws, payload: dict, counter: list,
 
 async def tail_enb(path: str, ue_map: UeMap) -> None:
     log_file = open(path, "r", errors="replace")
+    # The cell description is printed once at the top of the lteenb log.
+    for line in log_file.read(65536).splitlines():
+        ue_map.note_enb_line(line)
     log_file.seek(0, os.SEEK_END)
     pending = ""
     try:
@@ -796,10 +888,13 @@ async def tail_enb(path: str, ue_map: UeMap) -> None:
             pending += chunk
             while "\n" in pending:
                 raw, pending = pending.split("\n", 1)
-                if ("[RRC]" not in raw and "[NAS]" not in raw
-                        and "[S1AP]" not in raw):
+                line = ANSI_RE.sub("", raw).rstrip()
+                if "# Cell " in line:
+                    ue_map.note_enb_line(line)
+                if ("[RRC]" not in line and "[NAS]" not in line
+                        and "[S1AP]" not in line):
                     continue
-                ue_map.on_enb(ANSI_RE.sub("", raw).rstrip())
+                ue_map.on_enb(line)
     finally:
         log_file.close()
 
@@ -885,13 +980,22 @@ async def run(imsi: str, host: str, port: int, password: str | None,
             try:
                 async for raw_msg in sock:
                     msg = json.loads(raw_msg)
-                    if msg.get("message") == "log_get":
-                        ue_map = ue_map_box[0]
+                    kind = msg.get("message")
+                    ue_map = ue_map_box[0]
+                    if kind == "log_get":
                         if ue_map is not None:
                             try:
                                 ue_map.on_phy(msg)
                             except Exception as exc:
                                 print(f"[WARN]  PHY log parse failed: {exc}",
+                                      flush=True)
+                        continue
+                    if kind == "ue_get":
+                        if ue_map is not None:
+                            try:
+                                ue_map.on_ue_get(msg)
+                            except Exception as exc:
+                                print(f"[WARN]  ue_get parse failed: {exc}",
                                       flush=True)
                         continue
                     err = msg.get("error")
@@ -975,7 +1079,9 @@ async def run(imsi: str, host: str, port: int, password: str | None,
         print("[WARN]  Amarisoft eNB log not found. "
               "UE map will follow the MME log only.", flush=True)
     print("[INFO] RX level      : PUSCH epre + 10*log10(n_prb * 12) "
-          "from log_get phy.level=debug\n",
+          "from log_get phy.level=debug",
+          flush=True)
+    print("[INFO] cell_id       : ue_get stats, matched by eNB-UE id\n",
           flush=True)
 
     log_file = open(log_path, "r", errors="replace")
@@ -990,13 +1096,21 @@ async def run(imsi: str, host: str, port: int, password: str | None,
             if sock is None:
                 await asyncio.sleep(PHY_POLL_EVERY)
                 continue
-            payload = {
-                "message": "log_get",
-                "log_options": "phy.level=debug",
-                "message_id": make_id(counter),
-            }
+            payloads = (
+                {
+                    "message": "log_get",
+                    "log_options": "phy.level=debug",
+                    "message_id": make_id(counter),
+                },
+                {
+                    "message": "ue_get",
+                    "stats": True,
+                    "message_id": make_id(counter),
+                },
+            )
             try:
-                await sock.send(json.dumps(payload))
+                for payload in payloads:
+                    await sock.send(json.dumps(payload))
             except (websockets.exceptions.ConnectionClosed, OSError):
                 await asyncio.sleep(1.0)
                 continue
@@ -1289,7 +1403,7 @@ def main():
                         help="Password for WebSocket authentication")
     parser.add_argument("--enb-log", default=None,
                         help="Amarisoft eNB log to join with the MME "
-                             "(default: the live enb0.log)")
+                             "(default: the newest live enb*.log)")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Print half-open pairs while waiting for the second line")
     args = parser.parse_args()
